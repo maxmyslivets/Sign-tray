@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace SignTray;
 
 public partial class MainForm : Form
@@ -119,22 +121,30 @@ public partial class MainForm : Form
     {
         try
         {
-            var isPng = signature.FilePath.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
             var bytes = File.ReadAllBytes(signature.FilePath);
 
-            if (isPng)
+            // Detect file type by magic bytes, NOT by extension.
+            // Many files named .jpg are actually PNG with transparency.
+            var fileIsPng = bytes.Length > 8 &&
+                bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
+                bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A;
+
+            if (fileIsPng)
             {
-                // Copy raw PNG bytes to preserve transparency.
+                // PNG (even if named .jpg): copy raw PNG bytes + DIB with alpha.
                 // Stream must NOT be disposed — clipboard takes ownership.
                 var pngStream = new MemoryStream(bytes);
                 try
                 {
                     var dataObject = new DataObject();
+
+                    // 1) Raw PNG format — perfect alpha
                     dataObject.SetData("PNG", pngStream);
 
-                    // Also add as Bitmap for compatibility with apps that don't support PNG format
-                    using var img = Image.FromStream(new MemoryStream(bytes));
-                    dataObject.SetData(DataFormats.Bitmap, img);
+                    // 2) DIB with alpha for Office
+                    using var img = new Bitmap(Image.FromStream(new MemoryStream(bytes)));
+                    var dibStream = ConvertBitmapToDibWithAlpha(img);
+                    dataObject.SetData("DeviceIndependentBitmap", dibStream);
 
                     Clipboard.SetDataObject(dataObject, true);
                 }
@@ -146,7 +156,7 @@ public partial class MainForm : Form
             }
             else
             {
-                // JPG doesn't have transparency, SetImage is fine
+                // True JPEG (no alpha channel possible): standard SetImage.
                 using var img = Image.FromStream(new MemoryStream(bytes));
                 Clipboard.SetImage(img);
             }
@@ -181,5 +191,66 @@ public partial class MainForm : Form
     {
         trayIcon.Visible = false;
         Application.Exit();
+    }
+
+    /// <summary>
+    /// Converts a Bitmap to a DeviceIndependentBitmap (DIB) byte stream
+    /// that preserves the alpha channel in clipboard transfers.
+    /// </summary>
+    private static MemoryStream ConvertBitmapToDibWithAlpha(Bitmap bitmap)
+    {
+        int width = bitmap.Width;
+        int height = bitmap.Height;
+
+        // DIB is stored bottom-up, each row padded to 4 bytes
+        int stride = (width * 32 + 31) / 8;
+
+        // BITMAPINFOHEADER (40 bytes) + pixel data
+        int headerSize = 40;
+        int imageSize = stride * height;
+        int totalSize = headerSize + imageSize;
+
+        var ms = new MemoryStream(totalSize);
+        var bw = new BinaryWriter(ms);
+
+        // BITMAPINFOHEADER
+        bw.Write(headerSize);                  // biSize
+        bw.Write(width);                       // biWidth
+        bw.Write(height);                      // biHeight (positive = bottom-up)
+        bw.Write((short)1);                    // biPlanes
+        bw.Write((short)32);                   // biBitCount
+        bw.Write(0);                           // biCompression (BI_RGB)
+        bw.Write(imageSize);                   // biSizeImage
+        bw.Write(0);                           // biXPelsPerMeter
+        bw.Write(0);                           // biYPelsPerMeter
+        bw.Write(0);                           // biClrUsed
+        bw.Write(0);                           // biClrImportant
+
+        // Pixel data: BGRA, bottom-up rows
+        var rect = new Rectangle(0, 0, width, height);
+        var bmpData = bitmap.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly,
+            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+
+        try
+        {
+            int rowSize = Math.Abs(bmpData.Stride);
+            byte[] row = new byte[rowSize];
+            IntPtr ptr = bmpData.Scan0;
+
+            // Write rows from bottom to top (DIB is bottom-up)
+            for (int y = height - 1; y >= 0; y--)
+            {
+                Marshal.Copy(IntPtr.Add(ptr, y * bmpData.Stride), row, 0, rowSize);
+                bw.Write(row, 0, rowSize);
+            }
+        }
+        finally
+        {
+            bitmap.UnlockBits(bmpData);
+        }
+        bw.Flush();
+        ms.Position = 0;
+
+        return ms;
     }
 }
